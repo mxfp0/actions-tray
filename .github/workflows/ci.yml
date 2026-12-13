@@ -9,14 +9,14 @@ jobs:
   build:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run tests
         run: swift test
       - name: Build app bundle
         run: scripts/build-app.sh
       - name: Preserve bundle links and executable permissions
         run: ditto -c -k --keepParent build/ActionsTray.app build/ActionsTray.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ActionsTray
           path: build/ActionsTray.zip
