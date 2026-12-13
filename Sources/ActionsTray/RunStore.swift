@@ -1,26 +1,6 @@
 import Foundation
 import Observation
 
-enum NotifyMode: String, CaseIterable, Identifiable {
-    case all, failures, off
-
-    var id: Self { self }
-
-    var label: String {
-        switch self {
-        case .all: "All finished runs"
-        case .failures: "Failures only"
-        case .off: "Off"
-        }
-    }
-}
-
-struct RepoState {
-    var runs: [WorkflowRun] = []
-    var etag: String?
-    var error: String?
-}
-
 enum AddRepositoryError: LocalizedError {
     case invalid, duplicate, noToken
 
@@ -36,54 +16,90 @@ enum AddRepositoryError: LocalizedError {
 @MainActor
 @Observable
 final class RunStore {
+    private let defaults: UserDefaults
     private(set) var repos: [String] {
-        didSet { UserDefaults.standard.set(repos, forKey: Keys.repos) }
+        didSet { defaults.set(repos, forKey: Keys.repos) }
     }
     var pollInterval: Int {
         didSet {
-            UserDefaults.standard.set(pollInterval, forKey: Keys.pollInterval)
+            defaults.set(pollInterval, forKey: Keys.pollInterval)
             start()
         }
     }
     var notifyMode: NotifyMode {
-        didSet { UserDefaults.standard.set(notifyMode.rawValue, forKey: Keys.notifyMode) }
+        didSet { defaults.set(notifyMode.rawValue, forKey: Keys.notifyMode) }
+    }
+    private var filters: [String: RunFilter] {
+        didSet { defaults.set(try? JSONEncoder().encode(filters), forKey: Keys.filters) }
     }
     private(set) var states: [String: RepoState] = [:]
     private(set) var isRefreshing = false
     private(set) var authError: String?
     private(set) var tokenSource: TokenSource?
-    private(set) var lastRefresh: Date?
+    private(set) var rateLimitUntil: Date?
+    private var lastWake: Date?
 
     @ObservationIgnored let notifier = Notifier()
     @ObservationIgnored private var client: GitHubClient?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
-    /// Last observed state of each run, per repo. Absent until the repo's first successful fetch,
-    /// so runs that already finished before launch don't trigger notifications.
-    @ObservationIgnored private var seen: [String: [Int: RunState]] = [:]
+    @ObservationIgnored private var trackers: [String: NotificationTracker] = [:]
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var refreshAgain = false
 
     private enum Keys {
         static let repos = "repos"
+        static let filters = "filters"
         static let pollInterval = "pollInterval"
         static let notifyMode = "notifyMode"
     }
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard, client: GitHubClient? = nil) {
+        self.defaults = defaults
+        self.client = client
         repos = defaults.stringArray(forKey: Keys.repos) ?? []
-        pollInterval = defaults.object(forKey: Keys.pollInterval) as? Int ?? 5
+        pollInterval = defaults.object(forKey: Keys.pollInterval) as? Int ?? 30
         notifyMode = defaults.string(forKey: Keys.notifyMode).flatMap(NotifyMode.init) ?? .all
+        filters = defaults.data(forKey: Keys.filters).flatMap {
+            try? JSONDecoder().decode([String: RunFilter].self, from: $0)
+        } ?? [:]
     }
 
-    var allRuns: [WorkflowRun] {
-        repos.flatMap { states[$0]?.runs ?? [] }
+    func filter(for repo: String) -> RunFilter { filters[repo] ?? RunFilter() }
+
+    func setFilter(_ filter: RunFilter, for repo: String) {
+        guard repos.contains(repo), filter != self.filter(for: repo) else { return }
+        filters[repo] = filter.isEmpty ? nil : filter
+        trackers[repo] = nil
+        states[repo]?.retryAt = nil
+        revision += 1
+        start()
+    }
+
+    func filteredRuns(for repo: String) -> [WorkflowRun] {
+        states[repo]?.filtered(by: filter(for: repo)) ?? []
+    }
+
+    var lastRefresh: Date? {
+        let timestamps = repos.compactMap { states[$0]?.lastSuccess }
+        return timestamps.count == repos.count ? timestamps.min() : nil
+    }
+
+    var isStale: Bool {
+        guard !repos.isEmpty else { return false }
+        if authError != nil || rateLimitUntil != nil || repos.contains(where: { states[$0]?.error != nil }) {
+            return true
+        }
+        guard let lastRefresh else { return false }
+        return lastRefresh < (lastWake ?? .distantPast)
     }
 
     var activeCount: Int {
-        allRuns.count { $0.state.isActive }
+        repos.reduce(0) { $0 + filteredRuns(for: $1).count { $0.state.isActive } }
     }
 
     var overall: RunState? {
-        let board = repos.flatMap { (states[$0]?.runs ?? []).boardRuns() }
+        guard !isStale, lastRefresh != nil else { return nil }
+        let board = repos.flatMap { filteredRuns(for: $0).boardRuns() }
         guard !board.isEmpty else { return nil }
         if board.contains(where: \.state.isActive) { return .running }
         if board.contains(where: { $0.state == .failure }) { return .failure }
@@ -91,41 +107,91 @@ final class RunStore {
         return .success
     }
 
+    func wake() {
+        lastWake = .now
+        start()
+    }
+
     func start() {
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.refresh()
-                let delay = self.activeCount > 0 ? min(5, self.pollInterval) : self.pollInterval
-                try? await Task.sleep(for: .seconds(delay))
-            }
+        if isRefreshing {
+            refreshAgain = true
+        } else {
+            schedule(after: 0, trigger: .restart)
         }
     }
 
-    func refresh() async {
+    private func schedule(after delay: TimeInterval, trigger: RefreshTrigger = .timer) {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            await self?.refresh(trigger)
+        }
+    }
+
+    private func dueDate(for repo: String) -> Date {
+        if let retry = states[repo]?.retryAt { return retry }
+        guard let last = states[repo]?.lastSuccess else { return .distantPast }
+        let active = filteredRuns(for: repo).contains { $0.state.isActive }
+        return last.addingTimeInterval(active ? 5 : TimeInterval(max(5, pollInterval)))
+    }
+
+    func nextDelay(now: Date = .now) -> TimeInterval {
+        if let rateLimitUntil, rateLimitUntil > now {
+            return rateLimitUntil.timeIntervalSince(now)
+        }
+        if authError != nil { return max(60, TimeInterval(pollInterval)) }
+        guard let next = repos.map({ dueDate(for: $0) }).min() else { return TimeInterval(max(5, pollInterval)) }
+        return max(0, next.timeIntervalSince(now))
+    }
+
+    enum RefreshTrigger { case manual, restart, timer }
+
+    func refresh(_ trigger: RefreshTrigger = .manual) async {
         guard !isRefreshing else { return }
+        if trigger == .manual {
+            pollTask?.cancel()
+            for repo in repos where states[repo]?.actionError != nil { states[repo]?.actionError = nil }
+        }
         isRefreshing = true
-        defer { isRefreshing = false }
-        await fetch(repos)
-        lastRefresh = .now
+        defer {
+            isRefreshing = false
+            if pollTask != nil { schedule(after: nextDelay()) }
+        }
+        var reason = trigger
+        repeat {
+            refreshAgain = false
+            if let rateLimitUntil, rateLimitUntil > .now { return }
+            rateLimitUntil = nil
+            let targets = repos.filter { repo in
+                switch reason {
+                case .manual: true
+                case .restart: (states[repo]?.retryAt ?? .distantPast) <= .now
+                case .timer: dueDate(for: repo) <= .now
+                }
+            }
+            if !targets.isEmpty, let client = await authorizedClient() {
+                await fetch(targets, client: client)
+            }
+            reason = .restart
+        } while refreshAgain && !Task.isCancelled
     }
 
     func addRepository(_ input: String) async throws {
         guard let slug = Self.slug(from: input) else { throw AddRepositoryError.invalid }
-        guard let client = await authorizedClient() else { throw AddRepositoryError.noToken }
-        let fullName = try await client.repositoryFullName(slug)
+        let fullName = try await withClient { try await $0.repositoryFullName(slug) }
         guard !repos.contains(where: { $0.caseInsensitiveCompare(fullName) == .orderedSame }) else {
             throw AddRepositoryError.duplicate
         }
         repos.append(fullName)
-        await fetch([fullName])
+        start()
     }
 
     func removeRepository(_ repo: String) {
         repos.removeAll { $0 == repo }
         states[repo] = nil
-        seen[repo] = nil
+        filters[repo] = nil
+        trackers[repo] = nil
     }
 
     func moveRepository(_ repo: String, by offset: Int) {
@@ -135,9 +201,17 @@ final class RunStore {
 
     func setToken(_ token: String?) {
         TokenProvider.save(token?.trimmingCharacters(in: .whitespacesAndNewlines))
+        revision += 1
         client = nil
         tokenSource = nil
+        states = [:]
+        trackers = [:]
+        rateLimitUntil = nil
         start()
+    }
+
+    func failedJobs(for run: WorkflowRun, repo: String) async throws -> [FailedJob] {
+        try await withClient { try await $0.failedJobs(for: run, repo: repo) }
     }
 
     func rerunFailedJobs(_ run: WorkflowRun, repo: String) async {
@@ -149,58 +223,81 @@ final class RunStore {
     }
 
     private func perform(on repo: String, _ action: (GitHubClient) async throws -> Void) async {
-        guard let client = await authorizedClient() else { return }
         do {
-            try await action(client)
-            states[repo]?.error = nil
+            try await withClient(action)
+            states[repo]?.actionError = nil
+            start()
         } catch {
-            states[repo]?.error = error.localizedDescription
+            states[repo]?.actionError = error.localizedDescription
         }
-        await fetch([repo])
     }
 
-    private func fetch(_ targets: [String]) async {
-        guard !targets.isEmpty, let client = await authorizedClient() else { return }
-        let requests = targets.map { repo in
-            let etag = states[repo]?.etag
-            return (repo, Task { try await client.runs(repo: repo, etag: etag) })
-        }
+    private func fetch(_ targets: [String], client: GitHubClient) async {
+        let version = revision
+        await withTaskGroup(of: (String, Result<RepoState, Error>).self) { group in
+            for repo in targets {
+                let previous = states[repo] ?? RepoState()
+                let myWork = filter(for: repo).myWork
+                group.addTask {
+                    var next = previous
+                    do {
+                        try await next.refresh(client: client, repo: repo, myWork: myWork)
+                        return (repo, .success(next))
+                    } catch {
+                        return (repo, .failure(error))
+                    }
+                }
+            }
 
-        for (repo, request) in requests {
-            let outcome = await request.result
-            guard repos.contains(repo) else { continue }
-            switch outcome {
-            case .success(.notModified):
-                states[repo]?.error = nil
-            case .success(.updated(let runs, let etag)):
-                notifyFinished(runs, repo: repo)
-                states[repo] = RepoState(runs: runs, etag: etag)
-            case .failure(GitHubClient.APIError.unauthorized):
-                self.client = nil
-                authError = GitHubClient.APIError.unauthorized.localizedDescription
-            case .failure(let error):
-                states[repo, default: RepoState()].error = error.localizedDescription
+            for await (repo, result) in group {
+                guard !Task.isCancelled, revision == version, repos.contains(repo) else { continue }
+                switch result {
+                case .success(var next):
+                    next.actionError = states[repo]?.actionError
+                    states[repo] = next
+                    let runs = filteredRuns(for: repo)
+                    for alert in trackers[repo, default: NotificationTracker()].update(runs, mode: notifyMode) {
+                        notifier.runFinished(alert.run, repo: repo, recovered: alert.recovered)
+                    }
+                case .failure(let error):
+                    states[repo, default: RepoState()].recordFailure(error)
+                    handleAPIError(error)
+                }
             }
         }
     }
 
-    private func notifyFinished(_ runs: [WorkflowRun], repo: String) {
-        let previous = seen[repo]
-        seen[repo] = Dictionary(runs.map { ($0.id, $0.state) }, uniquingKeysWith: { first, _ in first })
-        guard let previous, notifyMode != .off else { return }
+    private func handleAPIError(_ error: Error) {
+        switch error {
+        case GitHubClient.APIError.unauthorized:
+            client = nil
+            authError = error.localizedDescription
+        case GitHubClient.APIError.rateLimited(let reset):
+            let retry = reset ?? Date.now.addingTimeInterval(60)
+            rateLimitUntil = max(rateLimitUntil ?? .distantPast, retry)
+        default: break
+        }
+    }
 
-        for run in runs where !run.state.isActive {
-            let before = previous[run.id]
-            guard before == nil || before!.isActive else { continue }
-            if notifyMode == .all || run.state == .failure {
-                notifier.runFinished(run, repo: repo)
-            }
+    private func withClient<T>(_ action: (GitHubClient) async throws -> T) async throws -> T {
+        if let rateLimitUntil, rateLimitUntil > .now {
+            throw GitHubClient.APIError.rateLimited(reset: rateLimitUntil)
+        }
+        guard let client = await authorizedClient() else { throw AddRepositoryError.noToken }
+        do {
+            return try await action(client)
+        } catch {
+            handleAPIError(error)
+            throw error
         }
     }
 
     private func authorizedClient() async -> GitHubClient? {
         if let client { return client }
-        guard let resolved = await Task.detached(operation: { TokenProvider.resolve() }).value else {
+        let version = revision
+        let resolved = await Task.detached { TokenProvider.resolve() }.value
+        guard version == revision else { return nil }
+        guard let resolved else {
             authError = "No GitHub token. Run `gh auth login`, or add a token in Settings."
             return nil
         }

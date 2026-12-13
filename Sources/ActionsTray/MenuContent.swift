@@ -46,10 +46,22 @@ struct MenuContent: View {
 
     private var footer: some View {
         HStack {
-            if let lastRefresh = store.lastRefresh {
+            if let reset = store.rateLimitUntil {
+                Label("Rate limited until \(reset.formatted(date: .omitted, time: .shortened))", systemImage: "clock")
+                    .foregroundStyle(.orange)
+            } else if let lastRefresh = store.lastRefresh {
                 TimelineView(.periodic(from: .now, by: 10)) { context in
-                    Text("Updated \(Format.ago(lastRefresh, now: context.date))")
+                    if store.isStale {
+                        Label("Stale · last updated \(Format.ago(lastRefresh, now: context.date))",
+                              systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("Updated \(Format.ago(lastRefresh, now: context.date))")
+                    }
                 }
+            } else if store.isStale {
+                Label("Waiting for a successful refresh", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
             }
             Spacer()
             Button("Quit") { NSApplication.shared.terminate(nil) }
@@ -68,6 +80,7 @@ struct MenuContent: View {
         }
         .buttonStyle(.borderless)
         .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -76,6 +89,7 @@ struct RunsView: View {
     let openSettings: () -> Void
 
     var body: some View {
+        let boards = store.repos.map { RunBoard(store.filteredRuns(for: $0)) }
         VStack(alignment: .leading, spacing: 14) {
             if let authError = store.authError {
                 Label(authError, systemImage: "key.slash")
@@ -90,8 +104,28 @@ struct RunsView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 20)
             }
-            ForEach(store.repos, id: \.self) { repo in
-                RepoSection(repo: repo, state: store.states[repo], store: store)
+            if boards.contains(where: { !$0.attention.isEmpty }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Needs attention", systemImage: "exclamationmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .accessibilityAddTraits(.isHeader)
+                    ForEach(Array(zip(store.repos, boards)), id: \.0) { repo, board in
+                        if !board.attention.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(repo).font(.caption).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                ForEach(board.attention) { run in
+                                    RunRow(run: run, repo: repo, store: store)
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+            }
+            ForEach(Array(zip(store.repos, boards)), id: \.0) { repo, board in
+                RepoSection(repo: repo, state: store.states[repo], board: board, store: store)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,39 +135,76 @@ struct RunsView: View {
 struct RepoSection: View {
     let repo: String
     let state: RepoState?
+    let board: RunBoard
     let store: RunStore
+    @State private var showsHistory = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Link(destination: URL(string: "https://github.com/\(repo)/actions")!) {
-                HStack(spacing: 4) {
-                    Text(repo).font(.subheadline.weight(.semibold))
-                    Image(systemName: "arrow.up.right").font(.caption2)
+            HStack {
+                Link(destination: URL(string: "https://github.com/\(repo)/actions")!) {
+                    HStack(spacing: 4) {
+                        Text(repo).font(.subheadline.weight(.semibold))
+                        Image(systemName: "arrow.up.right").font(.caption2)
+                    }
                 }
+                .foregroundStyle(.secondary)
+                Spacer()
+                RunFilterMenu(repo: repo, store: store)
             }
-            .foregroundStyle(.secondary)
             .padding(.horizontal, 8)
             .padding(.bottom, 2)
 
             if let error = state?.error {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
+                if let lastSuccess = state?.lastSuccess {
+                    TimelineView(.periodic(from: .now, by: 10)) { context in
+                        errorLabel("Stale · last updated \(Format.ago(lastSuccess, now: context.date)). \(error)")
+                    }
+                } else {
+                    errorLabel(error)
+                }
+            }
+            if let actionError = state?.actionError {
+                errorLabel(actionError)
             }
 
-            if let state {
-                let runs = state.runs.boardRuns().prefix(8)
-                if runs.isEmpty, state.error == nil {
-                    Text("No workflow runs.").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 8)
+            if state == nil {
+                message("Loading…")
+            } else if (board.attention + board.active + board.recent).isEmpty, state?.error == nil {
+                message(store.filter(for: repo).isEmpty ? "No workflow runs." : "No runs match these filters.")
+            }
+            ForEach(board.active + board.recent) { run in
+                RunRow(run: run, repo: repo, store: store)
+            }
+            if !board.history.isEmpty {
+                Button {
+                    showsHistory.toggle()
+                } label: {
+                    Label(showsHistory ? "Hide history" : "Show history (\(board.history.count))",
+                          systemImage: showsHistory ? "chevron.down" : "chevron.right")
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                 }
-                ForEach(runs) { run in
+                .buttonStyle(.borderless)
+            }
+            if showsHistory {
+                ForEach(board.history) { run in
                     RunRow(run: run, repo: repo, store: store)
                 }
-            } else {
-                Text("Loading…").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 8)
             }
         }
+    }
+
+    private func message(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 8)
+    }
+
+    private func errorLabel(_ error: String) -> some View {
+        Label(error, systemImage: "exclamationmark.triangle")
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 8)
     }
 }
 
@@ -142,9 +213,35 @@ struct RunRow: View {
     let repo: String
     let store: RunStore
     @State private var hovering = false
+    @State private var showsFailedJobs = false
     @Environment(\.openURL) private var openURL
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 0) {
+                runButton
+                if run.state == .failure {
+                    Button {
+                        showsFailedJobs.toggle()
+                    } label: {
+                        Image(systemName: showsFailedJobs ? "chevron.down" : "chevron.right")
+                            .font(.caption)
+                            .frame(width: 26, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help(showsFailedJobs ? "Hide failed jobs" : "Show failed jobs")
+                    .accessibilityLabel(showsFailedJobs ? "Hide failed jobs" : "Show failed jobs")
+                }
+            }
+            if showsFailedJobs && run.state == .failure {
+                FailedJobsView(run: run, repo: repo, store: store)
+                    .id(run.runAttempt)
+            }
+        }
+    }
+
+    private var runButton: some View {
         Button { openURL(run.htmlUrl) } label: {
             HStack(alignment: .top, spacing: 8) {
                 StatusIcon(state: run.state)
@@ -157,11 +254,11 @@ struct RunRow: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 6)
-                TimelineView(.periodic(from: .now, by: run.state.isActive ? 1 : 30)) { context in
+                TimelineView(.periodic(from: .now, by: run.isPending ? 1 : 30)) { context in
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(Format.duration(from: run.startedAt, to: run.state.isActive ? context.date : run.updatedAt))
+                        Text(Format.duration(from: run.startedAt, to: run.isPending ? context.date : run.updatedAt))
                             .monospacedDigit()
-                        Text(run.state.isActive ? label(for: run.state) : Format.ago(run.updatedAt, now: context.date))
+                        Text(statusLabel ?? Format.ago(run.updatedAt, now: context.date))
                     }
                 }
                 .font(.caption)
@@ -182,7 +279,7 @@ struct RunRow: View {
                 NSPasteboard.general.setString(run.htmlUrl.absoluteString, forType: .string)
             }
             Divider()
-            if run.state.isActive {
+            if run.isPending {
                 Button("Cancel Run") { Task { await store.cancel(run, repo: repo) } }
             } else if run.state == .failure || run.state == .cancelled {
                 Button("Re-run Failed Jobs") { Task { await store.rerunFailedJobs(run, repo: repo) } }
@@ -194,8 +291,13 @@ struct RunRow: View {
         [run.workflowName, run.headBranch, "#\(run.runNumber)"].compactMap(\.self).joined(separator: " · ")
     }
 
-    private func label(for state: RunState) -> String {
-        state == .queued ? "queued" : "running"
+    private var statusLabel: String? {
+        switch run.state {
+        case .queued: "queued"
+        case .running: "running"
+        case .actionRequired: run.isPending ? "awaiting approval" : "action required"
+        default: nil
+        }
     }
 }
 

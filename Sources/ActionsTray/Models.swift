@@ -13,6 +13,12 @@ struct WorkflowRun: Decodable, Identifiable, Hashable, Sendable {
         let fullName: String
     }
 
+    struct BranchKey: Hashable, Sendable {
+        let workflowId: Int
+        let headBranch: String?
+        let headRepository: String?
+    }
+
     let id: Int
     let name: String?
     let displayTitle: String
@@ -30,10 +36,15 @@ struct WorkflowRun: Decodable, Identifiable, Hashable, Sendable {
     let pullRequests: [Reference]
     let repository: RepositoryRef
     let headRepository: RepositoryRef?
+    var runAttempt: Int? = nil
 
     var state: RunState { RunState(status: status, conclusion: conclusion) }
     var startedAt: Date { runStartedAt ?? createdAt }
     var workflowName: String { name ?? "Workflow" }
+    var isPending: Bool { state.isActive || (state == .actionRequired && status != "completed") }
+    var branchKey: BranchKey {
+        BranchKey(workflowId: workflowId, headBranch: headBranch, headRepository: headRepository?.fullName.lowercased())
+    }
 
     /// GitHub lists only open pull requests on a run, so an empty list means the PR was merged or closed.
     /// Fork PRs never list theirs, so they can't be told apart and are kept.
@@ -73,14 +84,34 @@ enum RunState: Sendable {
 }
 
 extension [WorkflowRun] {
-    /// Every active run plus the most recent run of each workflow, newest first,
-    /// ignoring finished runs of pull requests that have since been merged or closed.
     func boardRuns() -> [WorkflowRun] {
-        var seenWorkflows = Set<Int>()
-        return filter { run in
-            if !run.state.isActive, run.belongsToClosedPullRequest { return false }
-            let firstOfWorkflow = seenWorkflows.insert(run.workflowId).inserted
-            return firstOfWorkflow || run.state.isActive
+        var seenBranches = Set<WorkflowRun.BranchKey>()
+        return boardHistory().filter { run in
+            run.isPending || seenBranches.insert(run.branchKey).inserted
         }
+    }
+
+    func boardHistory() -> [WorkflowRun] {
+        filter { $0.isPending || !$0.belongsToClosedPullRequest }
+            .sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }
+    }
+}
+
+struct RunBoard {
+    let attention: [WorkflowRun]
+    let active: [WorkflowRun]
+    let recent: [WorkflowRun]
+    let history: [WorkflowRun]
+
+    init(_ runs: [WorkflowRun], recentLimit: Int = 8) {
+        let board = runs.boardRuns()
+        attention = board.filter { $0.state == .failure || $0.state == .actionRequired }
+        active = board.filter(\.state.isActive)
+        recent = Array(board.lazy.filter {
+            !$0.isPending && $0.state != .failure && $0.state != .actionRequired
+        }.prefix(recentLimit))
+
+        let visible = Set((attention + active + recent).map(\.id))
+        history = runs.boardHistory().filter { !visible.contains($0.id) }
     }
 }

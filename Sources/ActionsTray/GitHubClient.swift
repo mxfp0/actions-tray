@@ -1,15 +1,11 @@
 import Foundation
 
 struct GitHubClient: Sendable {
-    enum RunsResponse: Sendable {
-        case notModified
-        case updated([WorkflowRun], etag: String?)
-    }
-
     enum APIError: LocalizedError {
         case unauthorized
         case notFound
         case forbidden
+        case pullRequestAccess
         case rateLimited(reset: Date?)
         case status(Int)
 
@@ -18,6 +14,7 @@ struct GitHubClient: Sendable {
             case .unauthorized: "GitHub rejected the token."
             case .notFound: "Repository not found, or the token can't see it."
             case .forbidden: "The token lacks permission for this action."
+            case .pullRequestAccess: "My work needs read access to pull requests. Grant access or turn off My work."
             case .rateLimited(let reset):
                 if let reset { "Rate limited until \(reset.formatted(date: .omitted, time: .shortened))." } else { "Rate limited." }
             case .status(let code): "GitHub returned HTTP \(code)."
@@ -26,6 +23,17 @@ struct GitHubClient: Sendable {
     }
 
     let token: String
+    typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    private let transport: Transport
+
+    init(token: String, transport: Transport? = nil) {
+        self.token = token
+        self.transport = transport ?? { request in
+            let (data, response) = try await Self.session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            return (data, http)
+        }
+    }
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -34,24 +42,18 @@ struct GitHubClient: Sendable {
         return URLSession(configuration: config)
     }()
 
-    func runs(repo: String, etag: String?) async throws -> RunsResponse {
-        var request = request("/repos/\(repo)/actions/runs?per_page=50")
-        if let etag {
-            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
-        }
-        let (data, response) = try await send(request)
-        if response.statusCode == 304 {
-            return .notModified
-        }
+    func currentLogin() async throws -> String {
+        try await get("/user", as: WorkflowRun.Actor.self).login
+    }
+
+    func get<T: Decodable>(_ path: String, as type: T.Type) async throws -> T {
+        let (data, response) = try await send(request(path))
         try check(response)
-        let page = try Self.decoder().decode(RunsPage.self, from: data)
-        return .updated(page.workflowRuns, etag: response.value(forHTTPHeaderField: "ETag"))
+        return try Self.decoder().decode(type, from: data)
     }
 
     func repositoryFullName(_ slug: String) async throws -> String {
-        let (data, response) = try await send(request("/repos/\(slug)"))
-        try check(response)
-        return try Self.decoder().decode(Repository.self, from: data).fullName
+        try await get("/repos/\(slug)", as: Repository.self).fullName
     }
 
     func rerunFailedJobs(repo: String, runID: Int) async throws {
@@ -64,7 +66,7 @@ struct GitHubClient: Sendable {
         try check(response)
     }
 
-    private func request(_ path: String, method: String = "GET") -> URLRequest {
+    func request(_ path: String, method: String = "GET") -> URLRequest {
         var request = URLRequest(url: URL(string: "https://api.github.com\(path)")!)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -73,17 +75,19 @@ struct GitHubClient: Sendable {
         return request
     }
 
-    private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await Self.session.data(for: request)
-        return (data, response as! HTTPURLResponse)
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await transport(request)
     }
 
-    private func check(_ response: HTTPURLResponse) throws {
+    func check(_ response: HTTPURLResponse, now: Date = .now) throws {
         switch response.statusCode {
         case 200..<300: return
         case 401: throw APIError.unauthorized
         case 404: throw APIError.notFound
         case 403, 429:
+            if let delay = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init) {
+                throw APIError.rateLimited(reset: now.addingTimeInterval(delay))
+            }
             guard response.value(forHTTPHeaderField: "x-ratelimit-remaining") == "0" || response.statusCode == 429 else {
                 throw APIError.forbidden
             }
@@ -95,7 +99,7 @@ struct GitHubClient: Sendable {
         }
     }
 
-    private static func decoder() -> JSONDecoder {
+    static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         decoder.dateDecodingStrategy = .iso8601

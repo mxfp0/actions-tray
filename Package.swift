@@ -5,6 +5,7 @@ let package = Package(
     name: "ActionsTray",
     platforms: [.macOS(.v15)],
     targets: [
-        .executableTarget(name: "ActionsTray", path: "Sources/ActionsTray")
+        .executableTarget(name: "ActionsTray", path: "Sources/ActionsTray"),
+        .testTarget(name: "ActionsTrayTests", dependencies: ["ActionsTray"])
     ]
 )

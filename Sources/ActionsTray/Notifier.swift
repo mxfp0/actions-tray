@@ -12,17 +12,18 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, Sendable {
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    func runFinished(_ run: WorkflowRun, repo: String) {
+    func runFinished(_ run: WorkflowRun, repo: String, recovered: Bool) {
         guard let center else { return }
         let content = UNMutableNotificationContent()
-        content.title = "\(run.workflowName) \(Self.verb(for: run.state))"
+        let verb = recovered ? "recovered" : Self.verb(for: run.state)
+        content.title = "\(run.workflowName) \(verb)"
         content.subtitle = [repo, run.headBranch].compactMap(\.self).joined(separator: " · ")
         content.body = run.displayTitle
         content.userInfo = ["url": run.htmlUrl.absoluteString]
         if run.state == .failure {
             content.sound = .default
         }
-        let id = "run-\(run.id)-\(run.updatedAt.timeIntervalSince1970)"
+        let id = "run-\(run.id)-\(run.runAttempt ?? 1)-\(run.updatedAt.timeIntervalSince1970)"
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
 

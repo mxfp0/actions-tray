@@ -17,24 +17,26 @@
 
 ## Menu bar icon
 
-The icon shows the combined state of every repository you watch, so you can tell how CI is doing without opening anything. Running beats failed, and failed beats waiting for approval.
+The icon summarizes runs matching your filters across all watched repositories. A warning takes priority over running, failed, waiting and passing states, in that order.
 
 | Icon | Meaning |
 | :---: | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/tray/idle-dark.png"><img src="docs/tray/idle-light.png" width="56" height="26" alt="idle icon"></picture> | No data yet: no repositories added, or the first refresh hasn't finished. |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/tray/passing-dark.png"><img src="docs/tray/passing-light.png" width="56" height="26" alt="passing icon"></picture> | All good. The latest run of every workflow passed (or was skipped or cancelled). |
+| ⚠️ | Data is stale or unavailable. Open the menu for the affected repository and its last successful check. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/tray/idle-dark.png"><img src="docs/tray/idle-light.png" width="56" height="26" alt="idle icon"></picture> | No matching runs, no repositories, or the first refresh is still pending. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/tray/passing-dark.png"><img src="docs/tray/passing-light.png" width="56" height="26" alt="passing icon"></picture> | All good. The latest completed runs on watched branches passed, were skipped or were cancelled. |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/tray/running-dark.png"><img src="docs/tray/running-light.png" width="56" height="26" alt="running icon"></picture> | Runs are queued or in progress. The number is how many. |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/tray/failed-dark.png"><img src="docs/tray/failed-light.png" width="56" height="26" alt="failed icon"></picture> | A workflow's latest run failed. |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/tray/approval-dark.png"><img src="docs/tray/approval-light.png" width="56" height="26" alt="approval icon"></picture> | A run is waiting for approval, such as a protected environment deployment. |
 
 ## Features
 
-- **Status at a glance.** The [menu bar icon](#menu-bar-icon) changes color and shape for running, failed and waiting runs, with a count of active runs.
-- **A board per repository.** Every workflow's latest run plus anything still in progress, with branch, run number, live duration and age.
-- **Notifications** when runs finish: all of them, failures only, or none. Clicking one opens the run.
-- **Quick actions.** Click a run to open it on GitHub; right-click to copy its link, cancel it, or re-run failed jobs.
-- **Light on the API.** Polls every 5 seconds by default using conditional requests, which don't count against GitHub's rate limit when nothing changed.
-- **No setup if you use the GitHub CLI.** It picks up your `gh` login automatically.
+- **Needs attention** groups current failures and pending approvals at the top. Expand a failure to open the failed job or step on GitHub.
+- **Repository boards** keep every matching active run visible and show the latest completed result per workflow and branch. Use **Show history** for other recent results.
+- **Filters** narrow the board, menu bar status and alerts by branch, workflow, author or **My work**.
+- **Notifications** can cover all completions, failures and recoveries, failures only, or none. A recovery is the first success after a failure on the same workflow and branch.
+- **Quick actions** let you open a run with a click. Right-click to copy its link, cancel it or re-run failed jobs.
+- **Adaptive refresh** checks every 30 seconds when idle and every 5 seconds during active runs. It revalidates cached results and backs off after errors or rate limits.
+- **GitHub CLI support** picks up your existing `gh` login automatically.
 
 ## Install
 
@@ -65,6 +67,12 @@ This builds a universal (Apple silicon + Intel) app, copies it to `/Applications
 
 Click the icon in the menu bar, open **Settings** (gear icon) and add repositories as `owner/repo` or by pasting a GitHub URL.
 
+### Choose what to watch
+
+Click the filter icon next to a repository name. Filters combine and persist across launches. **Author** matches the actor who triggered the run. **My work** matches your GitHub login or a linked open pull request you authored. When GitHub omits the pull request link, only the actor can match. Use **Clear filters** to restore the full board.
+
+The board starts with the latest 100 runs per repository. On larger repositories, the app also scans for older pending runs on the first refresh and at the first check after each two-minute interval. It follows them to completion. The history list and filter choices reflect loaded runs.
+
 ### Authentication
 
 Actions Tray looks for a token in this order:
@@ -72,7 +80,7 @@ Actions Tray looks for a token in this order:
 1. A personal access token saved in Settings (stored in your Keychain).
 2. The GitHub CLI: if you've run `gh auth login`, there's nothing else to do.
 
-A [fine-grained token](https://github.com/settings/personal-access-tokens/new) needs **Actions: read** on the repositories you watch, or **Actions: read and write** to cancel and re-run from the app. A classic token needs the `repo` scope for private repositories.
+A [fine-grained token](https://github.com/settings/personal-access-tokens/new) needs **Actions: read** on the repositories you watch, or **Actions: read and write** to cancel and re-run from the app. **My work** also needs **Pull requests: read** to look up linked pull requests. A classic token needs the `repo` scope for private repositories.
 
 The token is only ever sent to `api.github.com`.
 
@@ -80,7 +88,7 @@ The token is only ever sent to `api.github.com`.
 
 | Setting | Default |
 | --- | --- |
-| Refresh interval | 5 seconds |
+| Idle refresh interval | 30 seconds |
 | Notifications | All finished runs |
 | Launch at login | Off (works when the app is in `/Applications`) |
 
@@ -88,6 +96,7 @@ The token is only ever sent to `api.github.com`.
 
 ```sh
 swift build                    # debug build
+swift test                     # offline regression tests
 scripts/build-app.sh           # release app bundle in build/
 swift scripts/make-icon.swift  # regenerate the pixel-art icon
 ```

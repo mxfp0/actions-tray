@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [store] _ in
-            MainActor.assumeIsolated { store.start() }
+            MainActor.assumeIsolated { store.wake() }
         }
     }
 }
@@ -35,16 +35,17 @@ struct StatusLabel: View {
 
     var body: some View {
         HStack(spacing: 3) {
-            Image(nsImage: Self.icon(for: store.overall))
-            if store.activeCount > 0 {
+            Image(nsImage: Self.icon(for: store.overall, stale: store.isStale))
+            if !store.isStale, store.activeCount > 0 {
                 Text("\(store.activeCount)").monospacedDigit()
             }
         }
     }
 
     // MenuBarExtra renders SwiftUI images as templates, so colored states need a non-template NSImage.
-    private static func icon(for state: RunState?) -> NSImage {
+    private static func icon(for state: RunState?, stale: Bool) -> NSImage {
         let (symbol, color): (String, NSColor?) = switch state {
+        case nil where stale: ("exclamationmark.triangle.fill", .systemOrange)
         case nil: ("bolt.horizontal.circle", nil)
         case .success, .skipped, .cancelled: ("checkmark.circle", nil)
         case .running, .queued: ("arrow.triangle.2.circlepath.circle.fill", .systemOrange)
@@ -55,7 +56,7 @@ struct StatusLabel: View {
         if let color {
             config = config.applying(NSImage.SymbolConfiguration(paletteColors: [.white, color]))
         }
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "GitHub Actions status")!
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: stale ? "GitHub Actions data is stale" : "GitHub Actions status")!
             .withSymbolConfiguration(config)!
         image.isTemplate = color == nil
         return image

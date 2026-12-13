@@ -50,12 +50,13 @@ struct SettingsView: View {
             }
 
             section("Behavior") {
-                Picker("Refresh every", selection: $store.pollInterval) {
+                Picker("Refresh when idle", selection: $store.pollInterval) {
                     ForEach([5, 10, 15, 30, 60, 300], id: \.self) { seconds in
                         Text(seconds < 60 ? "\(seconds) seconds" : "\(seconds / 60) min").tag(seconds)
                     }
                 }
-                Text("Polls every 5 seconds while runs are in progress.").font(.caption).foregroundStyle(.secondary)
+                Text("Refreshes every 5 seconds while runs are active. Retries slow down after errors.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Notifications", selection: $store.notifyMode) {
                     ForEach(NotifyMode.allCases) { Text($0.label).tag($0) }
                 }
