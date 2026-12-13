@@ -66,7 +66,9 @@ This builds a universal (Apple silicon + Intel) app, copies it to `/Applications
 
 ## Usage
 
-Click the icon in the menu bar, open **Settings** (gear icon) and add repositories as `owner/repo` or by pasting a GitHub URL.
+Right-click or Control-click the menu bar icon to **Quit Actions Tray**.
+
+To get started, click the icon in the menu bar, open **Settings** (gear icon) and add repositories as `owner/repo` or by pasting a GitHub URL.
 
 ### Choose what to watch
 

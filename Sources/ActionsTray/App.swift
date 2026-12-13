@@ -18,8 +18,17 @@ struct ActionsTrayApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = RunStore()
+    private var clickMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { event in
+            guard let view = event.window?.contentView?.hitTest(event.locationInWindow),
+                  let menu = Self.contextMenu(for: event.type, modifiers: event.modifierFlags, over: view)
+            else { return event }
+
+            NSMenu.popUpContextMenu(menu, with: event, for: view)
+            return nil
+        }
         Updates.shared.start()
         store.notifier.activate()
         store.start()
@@ -28,6 +37,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [store] _ in
             MainActor.assumeIsolated { store.wake() }
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+    }
+
+    static func contextMenu(for click: NSEvent.EventType, modifiers: NSEvent.ModifierFlags, over view: NSView) -> NSMenu? {
+        guard view is NSStatusBarButton,
+              click == .rightMouseDown || (click == .leftMouseDown && modifiers.contains(.control))
+        else { return nil }
+
+        let menu = NSMenu()
+        let quit = menu.addItem(
+            withTitle: "Quit Actions Tray", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
+        )
+        quit.target = NSApp
+        return menu
     }
 }
 
