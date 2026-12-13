@@ -66,6 +66,10 @@ struct SettingsView: View {
                     Text(launchError).font(.caption).foregroundStyle(.red)
                 }
             }
+
+            section("Updates") {
+                UpdatesView()
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

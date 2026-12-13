@@ -12,11 +12,43 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - name: Run tests
+        run: swift test
       - name: Build app bundle
-        run: VERSION="${GITHUB_REF_NAME#v}" scripts/build-app.sh
+        env:
+          SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+        run: |
+          if [[ -n "$SPARKLE_PUBLIC_ED_KEY" ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Sparkle releases require a tag in the form v1.2.3." >&2
+              exit 1
+            fi
+            export SPARKLE_FEED_URL="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+          fi
+          VERSION="${GITHUB_REF_NAME#v}" scripts/build-app.sh
       - name: Package
-        run: ditto -c -k --keepParent build/ActionsTray.app "ActionsTray-${GITHUB_REF_NAME}.zip"
+        run: |
+          mkdir -p build/release
+          ditto -c -k --keepParent build/ActionsTray.app "build/release/ActionsTray-${GITHUB_REF_NAME}.zip"
+      - name: Sign update and appcast
+        if: vars.SPARKLE_PUBLIC_ED_KEY != ''
+        env:
+          SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
+        run: scripts/sign-update.sh
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "ActionsTray-${GITHUB_REF_NAME}.zip" --generate-notes
+        run: |
+          assets=("build/release/ActionsTray-${GITHUB_REF_NAME}.zip")
+          flags=(--verify-tag --generate-notes)
+          if [[ -f build/release/appcast.xml ]]; then
+            assets+=(build/release/appcast.xml)
+            flags+=(--latest)
+          else
+            signed_releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(.draft == false and any(.assets[]; .name == "appcast.xml")) | .tag_name')"
+            if [[ -n "$signed_releases" ]]; then
+              flags+=(--latest=false)
+            fi
+          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" "${flags[@]}"

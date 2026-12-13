@@ -37,6 +37,7 @@ The icon summarizes runs matching your filters across all watched repositories. 
 - **Quick actions** let you open a run with a click. Right-click to copy its link, cancel it or re-run failed jobs.
 - **Adaptive refresh** checks every 30 seconds when idle and every 5 seconds during active runs. It revalidates cached results and backs off after errors or rate limits.
 - **GitHub CLI support** picks up your existing `gh` login automatically.
+- **App updates** use [Sparkle in signed releases](docs/updates.md). Other builds link to GitHub Releases in Settings.
 
 ## Install
 
@@ -103,7 +104,7 @@ swift scripts/make-icon.swift  # regenerate the pixel-art icon
 
 The app is a SwiftPM executable using SwiftUI's `MenuBarExtra`; `scripts/build-app.sh` wraps it into an app bundle with an ad-hoc signature.
 
-Pushing a `v*` tag builds the app and publishes a GitHub release with the zipped bundle.
+Pushing a `v*` tag builds the app and publishes a GitHub release with the zipped bundle. Follow the [update signing guide](docs/updates.md) to enable automatic updates.
 
 ## License
 

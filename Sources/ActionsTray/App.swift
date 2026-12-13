@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = RunStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Updates.shared.start()
         store.notifier.activate()
         store.start()
         NSWorkspace.shared.notificationCenter.addObserver(
